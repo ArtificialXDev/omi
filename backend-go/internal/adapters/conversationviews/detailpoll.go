@@ -38,6 +38,7 @@ import (
 const (
 	reasonPaidLockHeal       = "paid_lock_heal"
 	reasonEnrichmentOwed     = "enrichment_owed"
+	reasonUnopenedOpen       = "v3_unopened_open"
 	reasonPendingAudioCard   = "pending_audio_card"
 	reasonPendingAudioRead   = "pending_audio_read_failed"
 	reasonSubscription       = "subscription_unparsed"
@@ -59,9 +60,8 @@ func (s *Store) DetailBody(ctx context.Context, call apix.Call, q conversations.
 	}
 	err = classify(err)
 	if r, ok := errors.AsType[refusal](err); ok {
-		// The snapshot has closed. Only Python can reacquire the enrichment lease or ask
-		// Firebase Auth when the account was created. A status poll never owes enrichment.
-		if q.CanForwardDetail && slices.Contains(forwardedReasons(), r.reason) {
+		// Only the account-date lookup also applies to status polls.
+		if q.CanForwardDetail && (!q.StatusPoll || r.reason == reasonPairingUnknown) && slices.Contains(forwardedReasons(), r.reason) {
 			s.list.metrics.forwarded(r)
 			return nil, apix.ErrForwardDetail
 		}
@@ -84,7 +84,9 @@ func (s *Store) detailBody(ctx context.Context, call apix.Call, q conversations.
 			}
 		}
 	}
-	query := readmodel.DetailQuery{ID: q.ID, Source: q.Source, IncludeDiscarded: q.IncludeDiscarded, StatusPoll: q.StatusPoll}
+	query := readmodel.DetailQuery{ID: q.ID, Source: q.Source, IncludeDiscarded: q.IncludeDiscarded, StatusPoll: q.StatusPoll,
+		// Only a read that can be handed to Python opens the row; any other is served as before.
+		Opens: q.Opens && q.CanForwardDetail}
 	history := s.freeHistory(ctx, call, q)
 	var row readmodel.Row
 	err := s.docs.ReadTenant(ctx, call, func(tx docstore.TenantReadTx) error {
@@ -230,6 +232,9 @@ func (s *Store) detailRow(ctx context.Context, tx docstore.TenantReadTx, owner s
 	card, reduced, err := shownCard(cards, row, q, now)
 	if err != nil || reduced {
 		return card, err
+	}
+	if detailread.OpensUnopened(row, q) {
+		return nil, refusal{reasonUnopenedOpen, conversations.ErrUnsupported}
 	}
 	if detailread.OwesEnrichment(row, q) {
 		return nil, refusal{reasonEnrichmentOwed, conversations.ErrUnsupported}
